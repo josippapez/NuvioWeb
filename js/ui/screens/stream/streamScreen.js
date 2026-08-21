@@ -1,4 +1,6 @@
 import { Router } from "../../navigation/router.js";
+import { describeMarkupDivergence } from "../../../core/diagnostics/markupDivergence.js";
+import { createPerfLogger } from "../../../core/diagnostics/perfSpan.js";
 import { ScreenUtils } from "../../navigation/screen.js";
 import { streamRepository } from "../../../data/repository/streamRepository.js";
 import { addonRepository } from "../../../data/repository/addonRepository.js";
@@ -689,6 +691,8 @@ function sortStreamsByAddonOrder(streams = [], sourceChips = []) {
     .map((entry) => entry.stream);
 }
 
+const streamPerf = createPerfLogger("stream-perf");
+
 export const StreamScreen = {
   cancelScheduledRender() {
     if (this.renderDelayTimer) {
@@ -924,6 +928,7 @@ export const StreamScreen = {
   },
 
   async mount(params = {}, navigationContext = {}) {
+    const mountStart = streamPerf.start();
     this.container = document.getElementById("stream");
     ScreenUtils.show(this.container);
     this.params = params || {};
@@ -1046,13 +1051,27 @@ export const StreamScreen = {
     this.render();
 
     if (restoringFromBack) {
+      streamPerf.log("mount", {
+        ms: streamPerf.since(mountStart),
+        mode: "restored",
+        streams: Number(this.streams?.length || 0)
+      });
       return;
     }
 
+    streamPerf.log("mount", {
+      ms: streamPerf.since(mountStart),
+      mode: "fresh",
+      streams: Number(this.streams?.length || 0)
+    });
+    // mount() returns here and the list fills in asynchronously, so everything
+    // the viewer experiences as "loading the sources" is measured by the
+    // loadStreams spans below, not by this one.
     void this.loadStreams();
   },
 
   async loadStreams() {
+    const loadStart = streamPerf.start();
     const token = this.loadToken;
     const itemType = normalizeType(this.params?.itemType);
     const videoId = String(this.params?.videoId || this.params?.itemId || "");
@@ -1073,7 +1092,9 @@ export const StreamScreen = {
     const badgeSettings = StreamBadgeSettingsStore.snapshot();
     const showAddonLogo = badgeSettings.showAddonLogo === true;
     if (showAddonLogo) {
+      const proxyStart = streamPerf.start();
       await ensureAddonLogoImageProxyReady();
+      streamPerf.log("addonLogoProxyReady", { ms: streamPerf.since(proxyStart) });
       if (token !== this.loadToken) {
         return;
       }
@@ -1156,6 +1177,7 @@ export const StreamScreen = {
       if (token !== this.loadToken) {
         return;
       }
+      const chunkStart = streamPerf.start();
       const chunkStreams = mergeStreamItems(
         [],
         this.applyAddonLogos(flattenStreams({ status: "success", data: groups }))
@@ -1163,13 +1185,24 @@ export const StreamScreen = {
       if (!chunkStreams.length) {
         return;
       }
+      // Each progressive batch blocks on its own image preload before the list
+      // grows, so this is where a slow badge/logo host stalls visible progress.
+      const chunkPreloadStart = streamPerf.start();
       await Promise.all([
         preloadMatchedStreamBadgeImages(chunkStreams, badgeSettings),
         ...(showAddonLogo ? [preloadAddonLogoImages(chunkStreams, this.addonLogoLookup)] : [])
       ]);
+      const chunkPreloadMs = streamPerf.since(chunkPreloadStart);
       if (token !== this.loadToken) {
         return;
       }
+      streamPerf.log("chunk", {
+        ms: streamPerf.since(chunkStart),
+        preloadMs: chunkPreloadMs,
+        addons: groups.length,
+        chunkStreams: chunkStreams.length,
+        streamsAfter: Number(this.streams?.length || 0) + chunkStreams.length
+      });
       this.streams = mergeStreamItems(this.streams, chunkStreams);
       this.scheduleDebridPreparation();
       markSuccessfulSources(
@@ -1220,11 +1253,18 @@ export const StreamScreen = {
     };
 
     try {
+      const fetchStart = streamPerf.start();
       const streamResult = await streamRepository.getStreamsFromAllAddons(
         itemType,
         videoId,
         options
       );
+      streamPerf.log("fetchAllAddons", {
+        ms: streamPerf.since(fetchStart),
+        sinceLoadStart: streamPerf.since(loadStart),
+        sourceChips: Number(this.sourceChips?.length || 0),
+        streamsSoFar: Number(this.streams?.length || 0)
+      });
       if (token !== this.loadToken) {
         return;
       }
@@ -1232,7 +1272,14 @@ export const StreamScreen = {
         [],
         this.applyAddonLogos(flattenStreams(streamResult))
       );
+      const chunkDrainStart = streamPerf.start();
+      const pendingChunkCount = pendingChunkTasks.size;
       await Promise.allSettled(Array.from(pendingChunkTasks));
+      streamPerf.log("drainChunkTasks", {
+        ms: streamPerf.since(chunkDrainStart),
+        pendingChunkTasks: pendingChunkCount,
+        streamsSoFar: Number(this.streams?.length || 0)
+      });
       if (token !== this.loadToken) {
         return;
       }
@@ -1244,10 +1291,16 @@ export const StreamScreen = {
         return key && !existingKeys.has(key);
       });
       if (missingStreams.length) {
+        const preloadStart = streamPerf.start();
         await Promise.all([
           preloadMatchedStreamBadgeImages(missingStreams, badgeSettings),
           ...(showAddonLogo ? [preloadAddonLogoImages(missingStreams, this.addonLogoLookup)] : [])
         ]);
+        streamPerf.log("preloadMissingImages", {
+          ms: streamPerf.since(preloadStart),
+          missingStreams: missingStreams.length,
+          showAddonLogo
+        });
         if (token !== this.loadToken) {
           return;
         }
@@ -1256,7 +1309,12 @@ export const StreamScreen = {
       this.scheduleDebridPreparation();
       markSuccessfulSources(this.streams.map((stream) => stream.addonName));
       if (this.streams.length && showAddonLogo) {
+        const logoStart = streamPerf.start();
         await preloadAddonLogoImages(this.streams, this.addonLogoLookup);
+        streamPerf.log("preloadAllAddonLogos", {
+          ms: streamPerf.since(logoStart),
+          streams: Number(this.streams.length || 0)
+        });
       }
       this.sourceChips = this.sourceChips.map((chip) =>
         chip.status === "loading" ? { ...chip, status: "error" } : chip
@@ -1284,6 +1342,12 @@ export const StreamScreen = {
         this.focusState = { zone: "filter", index: 0 };
       }
       this.requestRender();
+      streamPerf.log("settled", {
+        ms: streamPerf.since(loadStart),
+        streams: Number(this.streams?.length || 0),
+        visibleStreams: Number(this.getFilteredStreams()?.length || 0),
+        sourceChips: Number(this.sourceChips?.length || 0)
+      });
       this.scheduleErrorChipCleanup();
       this.maybeAutoResumeStream({ allLoaded: true });
       this.maybeAutoPlayStream({ allLoaded: true });
@@ -1293,6 +1357,10 @@ export const StreamScreen = {
       }
       this.loading = false;
       this.autoResumeUiActive = false;
+      streamPerf.log("failed", {
+        ms: streamPerf.since(loadStart),
+        streams: Number(this.streams?.length || 0)
+      });
       this.error = error?.message || "Failed to load streams.";
       this.sourceChips = this.sourceChips.map((chip) =>
         chip.status === "loading" ? { ...chip, status: "error" } : chip
@@ -1572,6 +1640,7 @@ export const StreamScreen = {
   },
 
   setAddonFilter(nextFilter, preferredZone = "filter", preferredIndex = 0) {
+    const filterStart = streamPerf.start();
     const targetFilter = String(nextFilter || "all");
     this.addonFilter = targetFilter;
     const filtered = this.getFilteredStreams(targetFilter);
@@ -1590,6 +1659,13 @@ export const StreamScreen = {
     }
     this.listScrollTop = 0;
     this.render();
+    streamPerf.log("setAddonFilter", {
+      ms: streamPerf.since(filterStart),
+      filter: targetFilter,
+      zone: String(preferredZone || ""),
+      visibleStreams: Number(filtered?.length || 0),
+      streams: Number(this.streams?.length || 0)
+    });
   },
 
   resolveCardActionForRow(row = null, preferredAction = "play") {
@@ -1840,10 +1916,17 @@ export const StreamScreen = {
   },
 
   applyFocus() {
+    const focusStart = streamPerf.start();
     const { chips, rows } = this.getFocusLists();
     if (!chips.length && !rows.length) {
       return;
     }
+    streamPerf.log("applyFocus", {
+      ms: streamPerf.since(focusStart),
+      zone: String(this.focusState?.zone || ""),
+      chips: chips.length,
+      rows: rows.length
+    });
     const zone = this.focusState?.zone || (rows.length ? "card" : "filter");
     const index = Number(this.focusState?.index || 0);
     if (zone === "card" && rows.length) {
@@ -2251,6 +2334,7 @@ export const StreamScreen = {
   },
 
   render() {
+    const renderStart = streamPerf.start();
     this.cancelScheduledRender();
     // Rebuilt markup means the memoised filtered-stream list may be stale.
     this._filteredStreamsCache = null;
@@ -2343,6 +2427,10 @@ export const StreamScreen = {
     // otherwise cause a genuinely changed list to retain stale DOM.
     const shellMounted = Boolean(this.container.querySelector(".stream-route-shell"));
     const markupUnchanged = shellMounted && this.renderedMarkup === nextMarkup;
+    const markupDivergence =
+      streamPerf.enabled() && shellMounted && !markupUnchanged && this.renderedMarkup
+        ? describeMarkupDivergence(this.renderedMarkup, nextMarkup)
+        : null;
 
     if (!markupUnchanged) {
       this.container.innerHTML = nextMarkup;
@@ -2359,6 +2447,18 @@ export const StreamScreen = {
     this.applyFocus();
     this.bindListScrollState();
     this.hasRenderedStreamRouteShell = true;
+    streamPerf.log("render", {
+      ms: streamPerf.since(renderStart),
+      domWrite: !markupUnchanged,
+      shellMounted,
+      divergence: markupDivergence,
+      loading: Boolean(this.loading),
+      streams: Number(this.streams?.length || 0),
+      visibleStreams: Number(this.getFilteredStreams()?.length || 0),
+      addonFilter: String(this.addonFilter || "all"),
+      sourceChips: Number(this.sourceChips?.length || 0),
+      focusables: Number(this.container?.querySelectorAll?.(".focusable")?.length || 0)
+    });
   },
 
   bindListScrollState() {
@@ -2636,6 +2736,23 @@ export const StreamScreen = {
   },
 
   onKeyDown(event) {
+    // Measures the whole synchronous response to one remote press, which is
+    // what "the list feels slow to move" actually refers to.
+    const keyStart = streamPerf.start();
+    try {
+      return this.handleKeyDown(event);
+    } finally {
+      streamPerf.log("onKeyDown", {
+        ms: streamPerf.since(keyStart),
+        keyCode: Number(event?.keyCode || 0),
+        zone: String(this.focusState?.zone || ""),
+        addonFilter: String(this.addonFilter || "all"),
+        visibleStreams: Number(this.getFilteredStreams()?.length || 0)
+      });
+    }
+  },
+
+  handleKeyDown(event) {
     // Any key during the auto-play countdown hands control back to the user.
     // Back just cancels and stays on the picker; other keys cancel and then do
     // their normal thing (OK on the highlighted stream plays it right away).

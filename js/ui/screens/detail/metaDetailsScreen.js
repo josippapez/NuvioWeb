@@ -1,4 +1,5 @@
 ﻿import { Router } from "../../navigation/router.js";
+import { createPerfLogger } from "../../../core/diagnostics/perfSpan.js";
 import { ScreenUtils } from "../../navigation/screen.js";
 import { metaRepository } from "../../../data/repository/metaRepository.js";
 import { watchProgressRepository } from "../../../data/repository/watchProgressRepository.js";
@@ -1325,6 +1326,8 @@ function captureHorizontalScrollMap(container) {
   return state;
 }
 
+const detailPerf = createPerfLogger("detail-perf");
+
 export const MetaDetailsScreen = {
   getRouteStateKey(params = {}) {
     const itemId = String(params?.itemId || "").trim();
@@ -1556,6 +1559,7 @@ export const MetaDetailsScreen = {
   },
 
   async mount(params = {}, navigationContext = {}) {
+    const mountStart = detailPerf.start();
     this.container = document.getElementById("detail");
     ScreenUtils.show(this.container);
     this.stopTrailerPlayback({
@@ -1692,9 +1696,15 @@ export const MetaDetailsScreen = {
     `;
 
     await this.loadDetail();
+    detailPerf.log("mount", {
+      ms: detailPerf.since(mountStart),
+      isBackNavigation: Boolean(this.isBackNavigation),
+      itemType: String(this.params?.itemType || "")
+    });
   },
 
   async loadDetail() {
+    const loadStart = detailPerf.start();
     const token = this.detailLoadToken;
     let { itemId, itemType = "movie", fallbackTitle = "Untitled" } = this.params || {};
     if (!itemId) {
@@ -1777,6 +1787,7 @@ export const MetaDetailsScreen = {
     const allProgressPromise = watchProgressRepository.getAll();
     const allWatchedPromise = watchedItemsRepository.getAll();
 
+    const resolveStart = detailPerf.start();
     const [metaResult, isSaved, initialProgress, watchedItem, allProgressItems, allWatchedItems] =
       await Promise.all([
         metaPromise,
@@ -1786,6 +1797,16 @@ export const MetaDetailsScreen = {
         allProgressPromise,
         allWatchedPromise
       ]);
+    // This await is the loading skeleton the viewer stares at. `meta` is capped
+    // at 4500ms by withTimeout; the library/progress reads are uncapped, so a
+    // slow one of those can hold Details past the metadata timeout.
+    detailPerf.log("resolveDetailData", {
+      ms: detailPerf.since(resolveStart),
+      sinceLoadStart: detailPerf.since(loadStart),
+      metaStatus: String(metaResult?.status || ""),
+      allProgressItems: Number(allProgressItems?.length || 0),
+      allWatchedItems: Number(allWatchedItems?.length || 0)
+    });
     const meta =
       metaResult.status === "success"
         ? metaResult.data
@@ -2933,6 +2954,20 @@ export const MetaDetailsScreen = {
   },
 
   render(meta, focusRestore = undefined) {
+    const renderStart = detailPerf.start();
+    try {
+      return this.renderDetailLayout(meta, focusRestore);
+    } finally {
+      detailPerf.log("render", {
+        ms: detailPerf.since(renderStart),
+        type: String(meta?.type || ""),
+        episodes: Number(meta?.videos?.length || 0),
+        focusables: Number(this.container?.querySelectorAll?.(".focusable")?.length || 0)
+      });
+    }
+  },
+
+  renderDetailLayout(meta, focusRestore = undefined) {
     if (this._sectionsUpdateRaf) {
       const cancelRaf =
         typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout;

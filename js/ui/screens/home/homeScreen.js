@@ -106,6 +106,9 @@ import {
   HOME_ROW_RETRY_TIMEOUT_MS,
   HOME_ROW_TIMEOUT_MS
 } from "./homeConstants.js";
+import { recordPerfDebugEvent } from "../../../core/diagnostics/consoleDebugBuffer.js";
+import { isPerfDiagnosticsEnabled } from "../../../core/diagnostics/perfDiagnostics.js";
+import { describeMarkupDivergence } from "../../../core/diagnostics/markupDivergence.js";
 import { resolveNextUpCandidates } from "./nextUpCandidateResolver.js";
 import {
   getContinueWatchingRenderItems,
@@ -140,6 +143,10 @@ const HOME_LAZY_IMAGE_SELECTOR =
 const HOME_LAZY_IMAGE_ROW_SELECTOR =
   ".home-row, .home-modern-row, .home-grid-section, .home-row-continue";
 
+function homePerfEnabled() {
+  return HOME_PERF_DEBUG || isPerfDiagnosticsEnabled();
+}
+
 function homePerfNow() {
   return typeof performance !== "undefined" && typeof performance.now === "function"
     ? performance.now()
@@ -147,11 +154,16 @@ function homePerfNow() {
 }
 
 function logHomePerf(stage, data = {}) {
-  if (!HOME_PERF_DEBUG) {
+  if (!homePerfEnabled()) {
     return;
   }
   try {
     console.info(`[home-perf] ${stage}`, data);
+  } catch (_) {}
+  try {
+    // A retail TV has no attached console, so the span also goes to the in-app
+    // Console debug screen where a reporter can actually read it back.
+    recordPerfDebugEvent("home-perf", stage, data);
   } catch (_) {}
 }
 
@@ -7176,7 +7188,7 @@ export const HomeScreen = {
       return currentMain || null;
     }
     if (currentMain !== target) {
-      const syncStart = HOME_PERF_DEBUG ? homePerfNow() : 0;
+      const syncStart = homePerfEnabled() ? homePerfNow() : 0;
       if (currentMain && currentMain.isConnected) {
         currentMain.classList.remove("focused");
       }
@@ -7564,7 +7576,7 @@ export const HomeScreen = {
     if (!current || !target || current === target) {
       return false;
     }
-    const focusStart = HOME_PERF_DEBUG ? homePerfNow() : 0;
+    const focusStart = homePerfEnabled() ? homePerfNow() : 0;
     const scrollAdjustments = this.getExpandedPosterScrollAdjustments(current, target, direction);
     const shouldInstantCollapseExpandedPoster =
       this.layoutMode === "modern" && (direction === "left" || direction === "right");
@@ -8048,7 +8060,7 @@ export const HomeScreen = {
   },
 
   async mount(params = {}, navigationContext = {}) {
-    const mountStart = HOME_PERF_DEBUG ? homePerfNow() : 0;
+    const mountStart = homePerfEnabled() ? homePerfNow() : 0;
     const waitForFreshContinueWatching = Boolean(params?.waitForFreshContinueWatching);
     this.container = document.getElementById("home");
     const restoredRouteFocusState =
@@ -8133,6 +8145,24 @@ export const HomeScreen = {
       this.container?.childNodes?.length &&
       String(this.renderedLayoutMode || "") === String(this.layoutMode || "")
     );
+    // `cleanup()` keeps the whole Home DOM alive on Tizen so a return is cheap.
+    // When the resume is refused the preserved DOM is discarded and rebuilt, so
+    // record which condition refused it - the cost is invisible in mount timings.
+    if (
+      homePerfEnabled() &&
+      Platform.isTizen() &&
+      this.homeDomPreserved &&
+      !canResumePreservedTizenHome
+    ) {
+      logHomePerf("resumeRejected", {
+        isBackNavigation: Boolean(navigationContext?.isBackNavigation),
+        hasLoadedOnce: Boolean(this.hasLoadedOnce),
+        rows: Number(this.rows?.length || 0),
+        childNodes: Number(this.container?.childNodes?.length || 0),
+        renderedLayoutMode: String(this.renderedLayoutMode || ""),
+        layoutMode: String(this.layoutMode || "")
+      });
+    }
     if (canResumePreservedTizenHome) {
       this.homeDomPreserved = false;
       this.container.classList.remove("home-dom-preserved");
@@ -8240,7 +8270,8 @@ export const HomeScreen = {
       ms: Number((homePerfNow() - mountStart).toFixed(2)),
       route: "home",
       background: false,
-      layoutMode: String(this.layoutMode || "")
+      layoutMode: String(this.layoutMode || ""),
+      mode: "initial"
     });
   },
 
@@ -8249,7 +8280,7 @@ export const HomeScreen = {
     preserveReturnState = false,
     waitForFreshContinueWatching = false
   } = {}) {
-    const loadStart = HOME_PERF_DEBUG ? homePerfNow() : 0;
+    const loadStart = homePerfEnabled() ? homePerfNow() : 0;
     const token = this.homeLoadToken;
     if (!background && waitForFreshContinueWatching && StartupSyncService.started) {
       globalThis.NuvioBootGuard?.stage?.("Synchronizing Continue Watching");
@@ -8364,7 +8395,7 @@ export const HomeScreen = {
       seenCatalogDescriptors.add(descriptorKey);
       return true;
     });
-    if (HOME_PERF_DEBUG) {
+    if (homePerfEnabled()) {
       logHomePerf("catalogDescriptors", {
         requested: catalogDescriptors.length,
         unique: uniqueCatalogDescriptors.length,
@@ -8947,7 +8978,7 @@ export const HomeScreen = {
   },
 
   render() {
-    const renderStart = HOME_PERF_DEBUG ? homePerfNow() : 0;
+    const renderStart = homePerfEnabled() ? homePerfNow() : 0;
     this.cancelScheduledRender();
     this.cancelModernCameraFollow({ stopAnimations: true });
     this.teardownModernTrackScrollPagination();
@@ -9206,6 +9237,13 @@ export const HomeScreen = {
     // collide, which could otherwise preserve stale DOM.
     const shellMounted = Boolean(this.container.querySelector(".home-shell"));
     const markupUnchanged = shellMounted && this.renderedMarkup === nextMarkup;
+    // A rewrite reparses, relays out and repaints every card. Capture what made
+    // this markup differ so a costly render can be read as a real content change
+    // or as a rebuild triggered by a one-render animation class.
+    const markupDivergence =
+      homePerfEnabled() && shellMounted && !markupUnchanged && this.renderedMarkup
+        ? describeMarkupDivergence(this.renderedMarkup, nextMarkup)
+        : null;
 
     if (!markupUnchanged) {
       this.container.innerHTML = nextMarkup;
@@ -9385,6 +9423,9 @@ export const HomeScreen = {
     logHomePerf("render", {
       ms: Number((homePerfNow() - renderStart).toFixed(2)),
       domWrite: !markupUnchanged,
+      shellMounted,
+      routeEnter: Boolean(routeEnterClass),
+      divergence: markupDivergence,
       layoutMode: this.layoutMode,
       rows: Number(this.rows?.length || 0),
       mountedRows,
@@ -11143,6 +11184,16 @@ export const HomeScreen = {
       this.rows.length &&
       this.container?.childNodes?.length
     );
+    // Pairs with the `resumeRejected` span: a `preserve` here followed by a
+    // rejected resume means the preserved DOM was carried at cost and then
+    // thrown away.
+    logHomePerf("cleanup", {
+      mode: preserveRenderedTizenHome ? "preserve" : "release",
+      route: "home",
+      rows: Number(this.rows?.length || 0),
+      childNodes: Number(this.container?.childNodes?.length || 0),
+      layoutMode: String(this.layoutMode || "")
+    });
     if (preserveRenderedTizenHome) {
       // Keep layout alive while another screen is shown. Re-displaying a large
       // Tizen catalog after display:none can itself force an expensive full
