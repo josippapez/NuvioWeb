@@ -1,8 +1,13 @@
 const MAX_EVENTS = 300;
+// Perf spans are emitted far more often than warnings - a single screen change
+// produces several. They get their own budget so enabling diagnostics can never
+// push the warnings and errors this screen exists for out of the buffer.
+const MAX_PERF_EVENTS = 400;
 const MAX_ARGUMENT_LENGTH = 6000;
 const MAX_MESSAGE_LENGTH = 16000;
 
 const events = [];
+const perfEvents = [];
 const listeners = new Set();
 
 let nextEventId = 1;
@@ -88,21 +93,44 @@ function notifyListeners() {
   });
 }
 
-function captureConsoleEvent(level, args) {
+function buildEvent(level, args) {
   const timestamp = Date.now();
   const formattedArgs = Array.prototype.slice.call(args || []).map(formatConsoleArgument);
-  events.push({
+  return {
     id: nextEventId++,
     level,
     timestamp,
     isoTime: new Date(timestamp).toISOString(),
     args: formattedArgs,
     message: truncate(formattedArgs.join(" "), MAX_MESSAGE_LENGTH)
-  });
+  };
+}
+
+function captureConsoleEvent(level, args) {
+  events.push(buildEvent(level, args));
   if (events.length > MAX_EVENTS) {
     events.splice(0, events.length - MAX_EVENTS);
   }
   notifyListeners();
+}
+
+// Entry point for flag-gated performance spans. Callers already decide whether
+// diagnostics are enabled, so this records unconditionally when reached.
+export function recordPerfDebugEvent(scope, stage, data = null) {
+  const label = `[${String(scope || "perf")}] ${String(stage || "")}`.trim();
+  perfEvents.push(buildEvent("perf", data === null ? [label] : [label, data]));
+  if (perfEvents.length > MAX_PERF_EVENTS) {
+    perfEvents.splice(0, perfEvents.length - MAX_PERF_EVENTS);
+  }
+  // Deliberately does NOT notify listeners. The Console debug screen re-renders
+  // its whole list on notification, that render is itself a long task, and the
+  // long-task observer would record it as another perf event - a self-sustaining
+  // loop that spins at roughly 1.3Hz while the screen sits idle and buries the
+  // real spans. The screen reads this buffer when it mounts instead.
+}
+
+export function getPerfDebugEventCount() {
+  return perfEvents.length;
 }
 
 export function installConsoleDebugBuffer() {
@@ -128,11 +156,16 @@ export function installConsoleDebugBuffer() {
   };
 }
 
-export function getConsoleDebugEvents() {
-  return events.map((event) => ({
-    ...event,
-    args: [...event.args]
-  }));
+// Both buffers share one id sequence, so merging by id restores the order the
+// events actually happened in.
+export function getConsoleDebugEvents({ includePerf = true } = {}) {
+  const merged = includePerf ? [...events, ...perfEvents] : [...events];
+  return merged
+    .sort((left, right) => left.id - right.id)
+    .map((event) => ({
+      ...event,
+      args: [...event.args]
+    }));
 }
 
 export function subscribeToConsoleDebugEvents(listener) {

@@ -3,9 +3,19 @@ import {
   getConsoleDebugEvents,
   subscribeToConsoleDebugEvents
 } from "../../../core/diagnostics/consoleDebugBuffer.js";
+import {
+  isPerfDiagnosticsEnabled,
+  setPerfDiagnosticsPersisted
+} from "../../../core/diagnostics/perfDiagnostics.js";
+import {
+  startMainThreadMonitor,
+  stopMainThreadMonitor
+} from "../../../core/diagnostics/mainThreadMonitor.js";
 import { Platform } from "../../../platform/index.js";
 import { Router } from "../../navigation/router.js";
 import { ScreenUtils } from "../../navigation/screen.js";
+
+const MAX_RENDERED_EVENTS = 150;
 
 function t(key, params = {}, fallback = key) {
   return I18n.t(key, params, { fallback });
@@ -58,11 +68,16 @@ function scrollIndicatorMarkup() {
 export const ConsoleDebugScreen = {
   container: null,
   focusKey: "log",
+  headerFocusKey: "back",
   unsubscribe: null,
+  pendingRenderTimer: null,
   logScrollTop: 0,
 
   async mount() {
     this.container = document.getElementById("debugConsole");
+    // Reading the log must not measure itself: this screen's own renders are
+    // long tasks, and recording them would drown the spans being investigated.
+    stopMainThreadMonitor();
     ScreenUtils.show(this.container);
     this.focusKey = this.focusKey || "log";
     if (!this.handleClickBound) {
@@ -79,10 +94,22 @@ export const ConsoleDebugScreen = {
         if (Router.getCurrent() !== "debugConsole") {
           return;
         }
-        const list = this.getLogList();
-        const maxScroll = list ? Math.max(0, list.scrollHeight - list.clientHeight) : 0;
-        const shouldStickToBottom = !list || maxScroll - Number(list.scrollTop || 0) < 96;
-        void this.render({ stickToBottom: shouldStickToBottom });
+        // Performance spans arrive in bursts, and each render rewrites the whole
+        // list. Coalesce a burst into one render so watching the log cannot
+        // itself become the slow thing being measured.
+        if (this.pendingRenderTimer) {
+          return;
+        }
+        this.pendingRenderTimer = setTimeout(() => {
+          this.pendingRenderTimer = null;
+          if (Router.getCurrent() !== "debugConsole") {
+            return;
+          }
+          const list = this.getLogList();
+          const maxScroll = list ? Math.max(0, list.scrollHeight - list.clientHeight) : 0;
+          const shouldStickToBottom = !list || maxScroll - Number(list.scrollTop || 0) < 96;
+          void this.render({ stickToBottom: shouldStickToBottom });
+        }, 150);
       });
     }
     await this.render({ stickToBottom: true });
@@ -96,6 +123,10 @@ export const ConsoleDebugScreen = {
       this.container.removeEventListener("wheel", this.handleWheelBound);
       this.container.removeEventListener("mousewheel", this.handleWheelBound);
     }
+    if (this.pendingRenderTimer) {
+      clearTimeout(this.pendingRenderTimer);
+      this.pendingRenderTimer = null;
+    }
     if (this.unsubscribe) {
       this.unsubscribe();
     }
@@ -104,6 +135,8 @@ export const ConsoleDebugScreen = {
     this.handleWheelBound = null;
     this.logScrollTop = Number(this.getLogList()?.scrollTop || this.logScrollTop || 0);
     ScreenUtils.hide(this.container);
+    // Resume measuring now that the screen is no longer the thing being measured.
+    startMainThreadMonitor();
   },
 
   getLogList() {
@@ -123,7 +156,7 @@ export const ConsoleDebugScreen = {
 
     return events
       .map((event) => {
-        const level = event.level === "error" ? "ERROR" : "WARN";
+        const level = event.level === "error" ? "ERROR" : event.level === "perf" ? "PERF" : "WARN";
         const message = event.args?.length ? event.args.join("\n\n") : event.message || "";
         return `
           <article class="debug-console-event debug-console-event-${escapeHtml(event.level)}">
@@ -141,7 +174,19 @@ export const ConsoleDebugScreen = {
 
   async render({ stickToBottom = false } = {}) {
     const previousScrollTop = Number(this.getLogList()?.scrollTop || this.logScrollTop || 0);
-    const events = getConsoleDebugEvents();
+    const allEvents = getConsoleDebugEvents();
+    // With performance spans enabled the buffer holds hundreds of entries, and
+    // writing them all as one innerHTML string measured ~510ms per render on a
+    // webOS TV. Only the newest are worth showing; the rest stay in the buffer.
+    const events =
+      allEvents.length > MAX_RENDERED_EVENTS
+        ? allEvents.slice(allEvents.length - MAX_RENDERED_EVENTS)
+        : allEvents;
+    const hiddenEventCount = allEvents.length - events.length;
+    const perfEnabled = isPerfDiagnosticsEnabled();
+    const perfLabel = perfEnabled
+      ? t("debug_console_perf_on", {}, "Performance spans: On")
+      : t("debug_console_perf_off", {}, "Performance spans: Off");
     this.container.innerHTML = `
       <div class="debug-console-shell">
         <header class="debug-console-header">
@@ -151,9 +196,32 @@ export const ConsoleDebugScreen = {
           </button>
           <div class="debug-console-heading">
             <h1>${escapeHtml(t("about_debug_console_title", {}, "Console debug"))}</h1>
-            <p>${escapeHtml(t("debug_console_subtitle", {}, "Last warnings and errors captured from this app session"))}</p>
+            <p>${escapeHtml(
+              perfEnabled
+                ? t(
+                    "debug_console_perf_restart",
+                    {},
+                    "Performance spans are recording. Reproduce the slow action, then read the PERF entries below."
+                  )
+                : t(
+                    "debug_console_subtitle",
+                    {},
+                    "Last warnings and errors captured from this app session"
+                  )
+            )}</p>
           </div>
-          <div class="debug-console-count">${escapeHtml(eventCountLabel(events.length))}</div>
+          <button
+            class="debug-console-back focusable"
+            data-focus-key="perf"
+            data-action="perf"
+            aria-pressed="${perfEnabled ? "true" : "false"}"
+          >
+            <span class="material-icons" aria-hidden="true">speed</span>
+            <span>${escapeHtml(perfLabel)}</span>
+          </button>
+          <div class="debug-console-count">${escapeHtml(eventCountLabel(allEvents.length))}${
+            hiddenEventCount > 0 ? escapeHtml(` (newest ${events.length})`) : ""
+          }</div>
         </header>
         <section class="debug-console-log-frame">
           ${scrollIndicatorMarkup()}
@@ -247,7 +315,25 @@ export const ConsoleDebugScreen = {
     this.applyFocus();
     if (target.dataset.action === "back") {
       await Router.back();
+      return;
     }
+    if (target.dataset.action === "perf") {
+      await this.togglePerfDiagnostics();
+    }
+  },
+
+  async togglePerfDiagnostics() {
+    const next = !isPerfDiagnosticsEnabled();
+    setPerfDiagnosticsPersisted(next);
+    if (next) {
+      // Enabling mid-session has to attach the observers now; a launch with the
+      // flag already on attaches them at boot instead.
+      startMainThreadMonitor();
+    } else {
+      stopMainThreadMonitor();
+    }
+    this.focusKey = "perf";
+    await this.render({ stickToBottom: false });
   },
 
   scrollLog(direction) {
@@ -293,6 +379,22 @@ export const ConsoleDebugScreen = {
       event?.preventDefault?.();
       if (current?.dataset?.action === "back") {
         await Router.back();
+        return;
+      }
+      if (current?.dataset?.action === "perf") {
+        await this.togglePerfDiagnostics();
+      }
+      return;
+    }
+
+    const isLeft = code === 37 || key === "arrowleft" || key === "left";
+    const isRight = code === 39 || key === "arrowright" || key === "right";
+    if (isLeft || isRight) {
+      const action = String(current?.dataset?.action || "");
+      if (action === "back" || action === "perf") {
+        event?.preventDefault?.();
+        this.focusKey = isRight ? "perf" : "back";
+        this.applyFocus();
       }
       return;
     }
@@ -304,23 +406,30 @@ export const ConsoleDebugScreen = {
     if (isUp || isDown) {
       event?.preventDefault?.();
       const direction = isUp ? -1 : 1;
-      if (current?.dataset?.action === "back" && direction > 0) {
+      const action = String(current?.dataset?.action || "");
+      const isHeaderAction = action === "back" || action === "perf";
+      if (isHeaderAction) {
+        // Coming back up from the log should land on whichever header button
+        // was left, not always on Back.
+        this.headerFocusKey = action;
+      }
+      if (isHeaderAction && direction > 0) {
         this.focusKey = "log";
         this.applyFocus();
         return;
       }
-      if (current?.dataset?.action === "log") {
+      if (action === "log") {
         const list = this.getLogList();
         const atTop = Number(list?.scrollTop || 0) <= 1;
         if (direction < 0 && atTop) {
-          this.focusKey = "back";
+          this.focusKey = this.headerFocusKey || "back";
           this.applyFocus();
           return;
         }
         this.scrollLog(direction);
         return;
       }
-      this.focusKey = direction > 0 ? "log" : "back";
+      this.focusKey = direction > 0 ? "log" : this.headerFocusKey || "back";
       this.applyFocus();
     }
   }

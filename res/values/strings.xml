@@ -322,6 +322,9 @@
     <string name="debug_console_empty_title">No warnings or errors</string>
     <string name="debug_console_empty_subtitle">Console warning/error events will appear here until the app is closed.</string>
     <string name="debug_console_event_count">%d events</string>
+    <string name="debug_console_perf_on">Performance spans: On</string>
+    <string name="debug_console_perf_off">Performance spans: Off</string>
+    <string name="debug_console_perf_restart">Performance spans are recording. Reproduce the slow action, then read the PERF entries below.</string>
     <string name="about_licenses_attributions">Licenses &amp; Attribution</string>
     <string name="about_licenses_attributions_subtitle">Data sources, acknowledgements, and Android licenses</string>
     <string name="licenses_attributions_title">Licenses &amp; Attribution</string>

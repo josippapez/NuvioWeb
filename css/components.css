@@ -10469,7 +10469,7 @@ button:focus-visible {
 .debug-console-header {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr) 220px;
+  grid-template-columns: 220px minmax(0, 1fr) 260px 220px;
   align-items: center;
   gap: 28px;
 }
@@ -10680,6 +10680,16 @@ html.legacy-webos .debug-console-log-frame {
 .debug-console-event-error .debug-console-level {
   background: rgba(244, 67, 54, 0.16);
   color: #ff8a80;
+}
+
+.debug-console-event-perf .debug-console-level {
+  background: rgba(79, 195, 247, 0.16);
+  color: #81d4fa;
+}
+
+.debug-console-back[aria-pressed="true"] {
+  background: rgba(79, 195, 247, 0.16);
+  color: #81d4fa;
 }
 
 .debug-console-time,

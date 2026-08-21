@@ -26,10 +26,19 @@ import { FolderDetailScreen } from "../screens/collection/folderDetailScreen.js"
 import { Platform } from "../../platform/index.js";
 import { RouteStateStore } from "./routeStateStore.js";
 import { LocalStore } from "../../core/storage/localStore.js";
+import { recordPerfDebugEvent } from "../../core/diagnostics/consoleDebugBuffer.js";
+import { isPerfDiagnosticsEnabled } from "../../core/diagnostics/perfDiagnostics.js";
+// Side-effect import: self-starts the long-task/input-latency observers when
+// diagnostics are already enabled at launch.
+import "../../core/diagnostics/mainThreadMonitor.js";
 
 const ROUTER_PERF_DEBUG = Boolean(
   globalThis.__NUVIO_DEBUG_ROUTER_PERF__ || globalThis.__NUVIO_DEBUG_HOME_PERF__
 );
+
+function routerPerfEnabled() {
+  return ROUTER_PERF_DEBUG || isPerfDiagnosticsEnabled();
+}
 
 function routerPerfNow() {
   return typeof performance !== "undefined" && typeof performance.now === "function"
@@ -38,11 +47,16 @@ function routerPerfNow() {
 }
 
 function logRouterPerf(stage, data = {}) {
-  if (!ROUTER_PERF_DEBUG) {
+  if (!routerPerfEnabled()) {
     return;
   }
   try {
     console.info(`[router-perf] ${stage}`, data);
+  } catch (_) {}
+  try {
+    // Mirrored into the in-app Console debug screen so the span is readable on
+    // a retail TV with no attached console.
+    recordPerfDebugEvent("router-perf", stage, data);
   } catch (_) {}
 }
 
@@ -337,7 +351,7 @@ export const Router = {
   },
 
   async navigate(routeName, params = {}, options = {}) {
-    const navigationStart = ROUTER_PERF_DEBUG ? routerPerfNow() : 0;
+    const navigationStart = routerPerfEnabled() ? routerPerfNow() : 0;
 
     const fromHistory = Boolean(options?.fromHistory);
     const skipStackPush = Boolean(options?.skipStackPush);
