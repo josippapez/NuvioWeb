@@ -1,4 +1,5 @@
 import { PlayerController } from "../../../core/player/playerController.js";
+import { createPerfLogger } from "../../../core/diagnostics/perfSpan.js";
 import {
   audioTrackLabelConflictsWithCodec,
   formatAudioCodecName,
@@ -2164,8 +2165,11 @@ function uniqueNonEmptyValues(values = []) {
   return unique;
 }
 
+const playerPerf = createPerfLogger("player-perf");
+
 export const PlayerScreen = {
   async mount(params = {}) {
+    const mountStart = playerPerf.start();
     this.container = document.getElementById("player");
     this.container.style.display = "block";
     this.container.classList.toggle("player-platform-webos", Environment.isWebOS());
@@ -2621,13 +2625,21 @@ export const PlayerScreen = {
           maxWaitMs: prioritizeWebOsRemoteMkvPlayback ? WEBOS_REMOTE_MKV_AUDIO_GATE_MAX_WAIT_MS : 0
         });
       }
+      // Baseline for the firstFrame span. Diagnostics-only field.
+      this.playbackStartupStartedAt = playerPerf.start();
       const playbackStartPromise = this.startPlayerControllerPlayback(
         this.activePlaybackUrl,
         this.buildPlaybackContext(sourceCandidate),
         { mountToken, sourceCandidate }
       );
       if (prioritizeWebOsRemoteMkvPlayback) {
+        // webOS remote MKV blocks mount until the media request is accepted, so
+        // a slow provider surfaces here rather than inside the mount span.
+        const gatedPlaybackStart = playerPerf.start();
         await playbackStartPromise;
+        playerPerf.log("mountGatedPlaybackStart", {
+          ms: playerPerf.since(gatedPlaybackStart)
+        });
         if (!this.isActiveMountToken(mountToken)) {
           return;
         }
@@ -2669,6 +2681,20 @@ export const PlayerScreen = {
       this.updateLoadingVisibility();
       this.setControlsVisible(false);
     }
+    // mount() returns before playback has a frame. Everything after this point
+    // is measured by the track-discovery and playStreamByUrl spans instead.
+    playerPerf.log("mount", {
+      ms: playerPerf.since(mountStart),
+      mode: this.isExternalFrameMode()
+        ? "external-frame"
+        : initialStreamUrl
+          ? "direct-url"
+          : "resolve-candidate",
+      restore: Boolean(this.pendingPlaybackRestore),
+      restoreSeconds: Number(this.pendingPlaybackRestore?.timeSeconds || 0),
+      streamCandidates: Number(this.streamCandidates?.length || 0),
+      episodes: Number(this.episodes?.length || 0)
+    });
   },
 
   isExternalFrameMode() {
@@ -5027,6 +5053,7 @@ export const PlayerScreen = {
   },
 
   renderPlayerUi() {
+    const renderStart = playerPerf.start();
     this.uiRefs = null;
     this.lastUiTickState = null;
     this.container.querySelector("#playerUiRoot")?.remove();
@@ -5171,6 +5198,11 @@ export const PlayerScreen = {
       this.renderPauseOverlay();
       this.renderNextEpisodeCard();
     }
+    playerPerf.log("renderPlayerUi", {
+      ms: playerPerf.since(renderStart),
+      external: this.isExternalFrameMode(),
+      focusables: Number(this.container?.querySelectorAll?.(".focusable")?.length || 0)
+    });
   },
 
   cachePlayerUiRefs(root = null) {
@@ -7528,6 +7560,7 @@ export const PlayerScreen = {
     nextEpisode,
     { streamItems = null, forceReload = true, error = null } = {}
   ) {
+    const pickerStart = playerPerf.start();
     let episodeIndex = this.episodes.findIndex(
       (episode) => String(episode?.id || "") === String(nextEpisode?.videoId || "")
     );
@@ -7577,13 +7610,27 @@ export const PlayerScreen = {
     this.renderSourcesPanel();
     this.renderEpisodePanel();
 
+    const pickerRenderMs = playerPerf.since(pickerStart);
+    let pickerStreamsMs = 0;
     if (!Array.isArray(streamItems)) {
+      const streamsStart = playerPerf.start();
       await this.openEpisodeStreamsView({ forceReload });
+      pickerStreamsMs = playerPerf.since(streamsStart);
     }
+    playerPerf.log("nextEpisodePicker", {
+      ms: playerPerf.since(pickerStart),
+      renderMs: pickerRenderMs,
+      streamsMs: pickerStreamsMs,
+      preloadedStreams: Array.isArray(streamItems) ? streamItems.length : 0,
+      panelStreams: Number(this.episodePanelStreams?.length || 0),
+      forceReload: Boolean(forceReload),
+      error: Boolean(error)
+    });
     return true;
   },
 
   async playNextEpisode({ userInitiated = false } = {}) {
+    const launchStart = playerPerf.start();
     const nextEpisode = this.resolveNextEpisodeInfo();
     const itemType = normalizeItemType(this.params?.itemType || "movie");
     if (
@@ -7602,6 +7649,13 @@ export const PlayerScreen = {
       (Boolean(settings.autoplayNextEpisode) ||
         Boolean(settings.streamAutoPlayPreferBingeGroupForNextEpisode));
     if (mode === "MANUAL" && !shouldAutoSelectInManualMode) {
+      // The picker span below covers the rest of this branch.
+      playerPerf.log("nextEpisodeAction", {
+        ms: playerPerf.since(launchStart),
+        route: "picker",
+        mode,
+        userInitiated: Boolean(userInitiated)
+      });
       return this.openNextEpisodeStreamPicker(nextEpisode, { forceReload: true });
     }
 
@@ -7625,11 +7679,13 @@ export const PlayerScreen = {
     this.renderNextEpisodeCard();
 
     try {
+      const resolveStart = playerPerf.start();
       const resolution = await this.resolveNextEpisodeStreamByAutoPlayPolicy(
         nextEpisode,
         itemType,
         settings
       );
+      const resolveMs = playerPerf.since(resolveStart);
       if (!this.isNextEpisodeLaunchActive(launchToken)) {
         return false;
       }
@@ -7652,9 +7708,11 @@ export const PlayerScreen = {
       }
       const bestStreamCandidate = selectedStream;
       const bestStream = streamDirectPlaybackUrl(bestStreamCandidate) || null;
+      const countdownStart = playerPerf.start();
       if (!(await this.runNextEpisodeCountdown(launchToken, bestStreamCandidate))) {
         return false;
       }
+      const countdownMs = playerPerf.since(countdownStart);
       const nextEpisodeIndex = this.episodes.findIndex(
         (episode) => String(episode?.id || "") === String(nextEpisode.videoId || "")
       );
@@ -7668,6 +7726,7 @@ export const PlayerScreen = {
       this.refreshLoadingOverlayPresentation();
       this.setControlsVisible(false);
       this.renderNextEpisodeCard();
+      const teardownStart = playerPerf.start();
       await PlayerController.flushCurrentProgress({ allowCloudSync: false });
       if (!this.isNextEpisodeLaunchActive(launchToken)) {
         return false;
@@ -7676,6 +7735,19 @@ export const PlayerScreen = {
       this.releaseCurrentEngineFsStreamBestEffort("next-episode", {
         removeTorrent: true,
         deferRemoveMs: ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS
+      });
+      // Logged before the route change: the next mount span picks up from here,
+      // so the two together account for the whole Next Episode action.
+      playerPerf.log("nextEpisodeAction", {
+        ms: playerPerf.since(launchStart),
+        route: "navigate",
+        mode,
+        resolveMs,
+        countdownMs,
+        teardownMs: playerPerf.since(teardownStart),
+        streams: streamItems.length,
+        userInitiated: Boolean(userInitiated),
+        consecutiveAutoPlayCount: Number(this.consecutiveAutoPlayCount || 0)
       });
       await Router.navigate(
         "player",
@@ -9137,6 +9209,7 @@ export const PlayerScreen = {
   },
 
   renderControlButtons() {
+    const renderStart = playerPerf.start();
     if (this.isExternalFrameMode()) {
       return;
     }
@@ -9235,9 +9308,17 @@ export const PlayerScreen = {
     this.renderNextEpisodeCard();
     this.syncPlayerOverlayLayoutState();
     this.renderBitmapSubtitleAtCurrentTime();
+    playerPerf.log("renderControlButtons", {
+      ms: playerPerf.since(renderStart),
+      controls: controls.length,
+      buttons: buttons.length,
+      zone: String(this.controlFocusZone || ""),
+      index: Number(this.controlFocusIndex || 0)
+    });
   },
 
   syncControlFocusDom() {
+    const syncStart = playerPerf.start();
     if (this.isExternalFrameMode()) {
       return;
     }
@@ -9259,6 +9340,14 @@ export const PlayerScreen = {
       !controlsMatchDom ||
       this.renderedControlSignature !== this.getControlRenderSignature(controls)
     ) {
+      // Logged before delegating so the markup rebuild is attributed to its own
+      // renderControlButtons span rather than to focus movement.
+      playerPerf.log("controlFocusSync", {
+        ms: playerPerf.since(syncStart),
+        path: "rerender",
+        controls: controls.length,
+        buttons: buttons.length
+      });
       this.renderControlButtons();
       return;
     }
@@ -9299,6 +9388,14 @@ export const PlayerScreen = {
     this.renderNextEpisodeCard();
     this.syncPlayerOverlayLayoutState();
     this.renderBitmapSubtitleAtCurrentTime();
+    playerPerf.log("controlFocusSync", {
+      ms: playerPerf.since(syncStart),
+      path: "focus-only",
+      controls: controls.length,
+      buttons: buttons.length,
+      zone: String(this.controlFocusZone || ""),
+      index: Number(this.controlFocusIndex || 0)
+    });
   },
 
   isDialogOpen() {
@@ -9642,6 +9739,16 @@ export const PlayerScreen = {
       return false;
     }
     this.hasPresentedPlaybackFrame = true;
+    playerPerf.log("firstFrame", {
+      ms: playerPerf.since(this.playbackStartupStartedAt || 0),
+      engine: String(PlayerController.playbackEngine || ""),
+      restore: Boolean(this.pendingPlaybackRestore),
+      trackDiscoveryInProgress: Boolean(this.trackDiscoveryInProgress),
+      startupAudioGateActive: Boolean(this.startupAudioGateActive),
+      audioPreferenceApplied: Boolean(this.startupAudioPreferenceApplied),
+      embeddedAudioTracks: Number(this.embeddedAudioTracks?.length || 0),
+      embeddedSubtitleTracks: Number(this.embeddedSubtitleTracks?.length || 0)
+    });
     this.warmBitmapSubtitleSharedResources();
     if (!this.startupTrackPreferenceReady) {
       // Some P2P / engineFs startups expose tracks before the first real frame
@@ -10397,24 +10504,37 @@ export const PlayerScreen = {
   },
 
   togglePause({ focusControls = true } = {}) {
+    const toggleStart = playerPerf.start();
     const preserveProgressFocus = this.controlFocusZone === "progress";
     if (this.isExternalFrameMode()) {
       return;
     }
     if (this.paused) {
       this.dismissPauseOverlay();
+      const resumeStart = playerPerf.start();
       PlayerController.resume();
+      const controllerMs = playerPerf.since(resumeStart);
       this.paused = false;
       this.updateMediaSessionPlaybackState();
       this.setControlsVisible(true, { focus: false });
       if (preserveProgressFocus) {
         this.controlFocusZone = "progress";
       }
+      const resumeRenderStart = playerPerf.start();
       this.renderControlButtons();
+      playerPerf.log("togglePause", {
+        ms: playerPerf.since(toggleStart),
+        controllerMs,
+        renderMs: playerPerf.since(resumeRenderStart),
+        to: "playing",
+        engine: String(PlayerController.playbackEngine || "")
+      });
       return;
     }
 
+    const pauseStart = playerPerf.start();
     PlayerController.pause();
+    const pauseControllerMs = playerPerf.since(pauseStart);
     this.paused = true;
     this.updateMediaSessionPlaybackState();
     if (!focusControls && !preserveProgressFocus) {
@@ -10424,8 +10544,17 @@ export const PlayerScreen = {
     if (preserveProgressFocus) {
       this.controlFocusZone = "progress";
     }
+    const pauseRenderStart = playerPerf.start();
     this.renderControlButtons();
+    const pauseRenderMs = playerPerf.since(pauseRenderStart);
     this.schedulePauseOverlay();
+    playerPerf.log("togglePause", {
+      ms: playerPerf.since(toggleStart),
+      controllerMs: pauseControllerMs,
+      renderMs: pauseRenderMs,
+      to: "paused",
+      engine: String(PlayerController.playbackEngine || "")
+    });
   },
 
   resolveMediaAction(event) {
@@ -10618,6 +10747,11 @@ export const PlayerScreen = {
       return;
     }
 
+    const playStart = playerPerf.start();
+    this.playbackStartupStartedAt = playStart;
+    let engineFsReleaseMs = 0;
+    let gatedPlaybackStartMs = 0;
+    let embeddedBootstrapMs = 0;
     const selectedIndex = this.streamCandidates.findIndex((entry) => entry.url === streamUrl);
     if (selectedIndex >= 0) {
       this.currentStreamIndex = selectedIndex;
@@ -10652,9 +10786,11 @@ export const PlayerScreen = {
         !nextEngineFsState ||
         String(this.currentEngineFsStream.infoHash || "").toLowerCase() !==
           String(nextEngineFsState.infoHash || "").toLowerCase();
+      const engineFsReleaseStart = playerPerf.start();
       await this.releaseCurrentEngineFsStream("source-change", {
         removeTorrent: removePreviousTorrent
       });
+      engineFsReleaseMs = playerPerf.since(engineFsReleaseStart);
       if (!this.isActiveMountToken(mountToken)) {
         return;
       }
@@ -10781,10 +10917,12 @@ export const PlayerScreen = {
     if (prioritizeWebOsRemoteMkvPlayback) {
       // Claim the remote media request before the companion service probes the
       // same URL. Some providers rate-limit simultaneous Range requests.
+      const gatedPlaybackStart = playerPerf.start();
       await this.startPlayerControllerPlayback(this.activePlaybackUrl, playbackContext, {
         mountToken,
         sourceCandidate
       });
+      gatedPlaybackStartMs = playerPerf.since(gatedPlaybackStart);
       if (!this.isActiveMountToken(mountToken)) {
         return;
       }
@@ -10804,11 +10942,15 @@ export const PlayerScreen = {
           this.initialEmbeddedTrackBootstrapPromise = null;
         }
       });
+      // Bounded wait (900ms) before playback is allowed to start.
+      const embeddedBootstrapStart = playerPerf.start();
       await this.waitForInitialEmbeddedTrackBootstrap();
+      embeddedBootstrapMs = playerPerf.since(embeddedBootstrapStart);
       if (!this.isActiveMountToken(mountToken)) {
         return;
       }
     }
+    const dialogsRenderStart = playerPerf.start();
     this.updateModalBackdrop();
     this.renderSubtitleDialog();
     this.renderAudioDialog();
@@ -10819,11 +10961,25 @@ export const PlayerScreen = {
         sourceCandidate
       });
     }
+    const dialogsRenderMs = playerPerf.since(dialogsRenderStart);
     this.paused = false;
     this.refreshTrackDialogs();
     this.updateUiTick();
     this.setControlsVisible(true, { focus: false });
     this.schedulePlaybackStallGuard();
+    // Playback is only requested by this point; the firstFrame span reports when
+    // it actually became visible.
+    playerPerf.log("playStreamByUrl", {
+      ms: playerPerf.since(playStart),
+      engineFsReleaseMs,
+      gatedPlaybackStartMs,
+      embeddedBootstrapMs,
+      dialogsRenderMs,
+      engineFs: Boolean(this.currentEngineFsStream),
+      preservePlaybackState: Boolean(preservePlaybackState),
+      restore: Boolean(this.pendingPlaybackRestore),
+      streamCandidates: Number(this.streamCandidates?.length || 0)
+    });
   },
 
   async playStreamCandidate(streamCandidate, options = {}) {
@@ -10834,6 +10990,9 @@ export const PlayerScreen = {
     if (!streamCandidate) {
       return;
     }
+    const candidateStart = playerPerf.start();
+    let debridResolveMs = 0;
+    let p2pResolveMs = 0;
     let targetUrl = streamDirectPlaybackUrl(streamCandidate);
     if (!targetUrl) {
       const resolveContext = {
@@ -10850,7 +11009,13 @@ export const PlayerScreen = {
       let resolveFailureDetail = "";
 
       if (DirectDebridResolver.canResolveStream(streamCandidate, resolveContext)) {
+        const debridStart = playerPerf.start();
         const result = await DirectDebridResolver.resolve(streamCandidate, resolveContext);
+        debridResolveMs = playerPerf.since(debridStart);
+        playerPerf.log("debridResolve", {
+          ms: debridResolveMs,
+          status: String(result?.status || "")
+        });
         if (!this.isActiveMountToken(mountToken)) {
           return;
         }
@@ -10902,9 +11067,16 @@ export const PlayerScreen = {
       }
 
       if (!targetUrl && canUseP2p) {
+        const p2pStart = playerPerf.start();
         const result = canUseEngineFs
           ? await WebOsEngineFsResolver.resolve(streamCandidate, resolveContext)
           : await TizenStreamingServerResolver.resolve(streamCandidate, resolveContext);
+        p2pResolveMs = playerPerf.since(p2pStart);
+        playerPerf.log("p2pResolve", {
+          ms: p2pResolveMs,
+          resolver: canUseEngineFs ? "enginefs" : "tizen",
+          status: String(result?.status || "")
+        });
         if (!this.isActiveMountToken(mountToken)) {
           const resolvedEngineFs = result?.stream?.engineFs || null;
           if (resolvedEngineFs?.infoHash) {
@@ -11013,10 +11185,18 @@ export const PlayerScreen = {
       );
     }
     this.rememberSelectedStreamPreference(streamCandidate);
+    const startPlaybackStart = playerPerf.start();
     await this.playStreamByUrl(targetUrl, {
       ...options,
       mountToken,
       sourceCandidate: streamCandidate
+    });
+    playerPerf.log("playStreamCandidate", {
+      ms: playerPerf.since(candidateStart),
+      debridResolveMs,
+      p2pResolveMs,
+      playStreamByUrlMs: playerPerf.since(startPlaybackStart),
+      preservePlaybackState: Boolean(options?.preservePlaybackState)
     });
   },
 
@@ -11651,8 +11831,11 @@ export const PlayerScreen = {
   },
 
   refreshTrackDialogs() {
+    const refreshStart = playerPerf.start();
     this.invalidateTrackDialogCaches();
+    const syncTrackStateStart = playerPerf.start();
     this.syncTrackState();
+    const syncTrackStateMs = playerPerf.since(syncTrackStateStart);
     const audioTrackSetSignature = this.getStartupAudioTrackSetSignature();
     if (
       Environment.isWebOS() &&
@@ -11673,9 +11856,15 @@ export const PlayerScreen = {
     }
     this.startupAudioTrackSetSignature = audioTrackSetSignature;
     this.ensureSupportedAudioTrackSelected();
+    let startupAudioPreferenceMs = 0;
+    let startupSubtitlePreferenceMs = 0;
     if (this.startupTrackPreferenceReady) {
+      const startupAudioStart = playerPerf.start();
       this.applyStartupAudioPreference();
+      startupAudioPreferenceMs = playerPerf.since(startupAudioStart);
+      const startupSubtitleStart = playerPerf.start();
       this.applyStartupSubtitlePreference();
+      startupSubtitlePreferenceMs = playerPerf.since(startupSubtitleStart);
     }
     this.refreshSubtitleCueStyles();
     this.renderControlButtons();
@@ -11685,6 +11874,20 @@ export const PlayerScreen = {
     if (this.audioDialogVisible) {
       this.renderAudioDialog();
     }
+    playerPerf.log("refreshTrackDialogs", {
+      ms: playerPerf.since(refreshStart),
+      syncTrackStateMs,
+      startupAudioPreferenceMs,
+      startupSubtitlePreferenceMs,
+      embeddedAudioTracks: Number(this.embeddedAudioTracks?.length || 0),
+      embeddedSubtitleTracks: Number(this.embeddedSubtitleTracks?.length || 0),
+      manifestAudioTracks: Number(this.manifestAudioTracks?.length || 0),
+      manifestSubtitleTracks: Number(this.manifestSubtitleTracks?.length || 0),
+      addonSubtitles: Number(this.subtitles?.length || 0),
+      audioPreferenceApplied: Boolean(this.startupAudioPreferenceApplied),
+      subtitlePreferenceApplied: Boolean(this.startupSubtitlePreferenceApplied),
+      retryPending: Boolean(this.startupAudioPreferenceRetryTimer)
+    });
   },
 
   invalidateTrackDialogCaches() {
@@ -11827,10 +12030,13 @@ export const PlayerScreen = {
     this.trackDiscoveryDeadline = Math.max(requestedDeadline, existingDeadline);
     this.clearTrackDiscoveryTimer();
 
+    const discoveryStart = playerPerf.start();
+    let discoveryTicks = 0;
     const tick = () => {
       if (token !== this.trackDiscoveryToken) {
         return;
       }
+      discoveryTicks += 1;
 
       const now = Date.now();
       const shouldRetryEmbeddedTracks =
@@ -11877,6 +12083,22 @@ export const PlayerScreen = {
         if (webOsStartupPreferenceWaitExpired) {
           this.clearStartupAudioPreferenceRetry();
         }
+        playerPerf.log("trackDiscovery", {
+          ms: playerPerf.since(discoveryStart),
+          ticks: discoveryTicks,
+          reason: doneByTimeout
+            ? webOsStartupPreferenceWaitExpired
+              ? "startup-audio-window"
+              : "timeout"
+            : doneByData
+              ? "data"
+              : "idle",
+          embeddedAudioTracks: Number(this.embeddedAudioTracks?.length || 0),
+          embeddedSubtitleTracks: Number(this.embeddedSubtitleTracks?.length || 0),
+          manifestAudioTracks: Number(this.manifestAudioTracks?.length || 0),
+          manifestSubtitleTracks: Number(this.manifestSubtitleTracks?.length || 0),
+          addonSubtitles: Number(this.subtitles?.length || 0)
+        });
         this.refreshTrackDialogs();
         return;
       }
@@ -11921,6 +12143,7 @@ export const PlayerScreen = {
   },
 
   async loadEmbeddedSubtitleTracks() {
+    const loadStart = playerPerf.start();
     const probeUrl = this.getTrackProbeUrl();
     if (
       probeUrl &&
@@ -11959,10 +12182,12 @@ export const PlayerScreen = {
         Environment.isWebOS() && typeof PlayerController.refreshWebOsDeviceInfo === "function"
           ? PlayerController.refreshWebOsDeviceInfo()
           : Promise.resolve();
+      const probeStart = playerPerf.start();
       const [, tracks] = await Promise.all([
         capabilityPromise,
         localMediaTracksRepository.getTracks(probeUrl)
       ]);
+      const probeMs = playerPerf.since(probeStart);
       if (requestToken !== this.embeddedSubtitleLoadToken) {
         return;
       }
@@ -11989,6 +12214,14 @@ export const PlayerScreen = {
       this.selectedEmbeddedAudioTrackIndex = Number.isFinite(selectedEmbeddedAudioTrack)
         ? selectedEmbeddedAudioTrack
         : -1;
+      playerPerf.log("embeddedTracks", {
+        ms: playerPerf.since(loadStart),
+        probeMs,
+        subtitleTracks: this.embeddedSubtitleTracks.length,
+        audioTracks: this.embeddedAudioTracks.length,
+        canLoadSubtitleTracks,
+        canLoadAudioTracks
+      });
       this.refreshTrackDialogs();
     })()
       .catch((error) => {
@@ -14143,7 +14376,22 @@ export const PlayerScreen = {
       this.subtitleFocusedRail = "options";
     }
 
+    const selectStart = playerPerf.start();
     this.applySubtitleEntry(option.entry);
+    playerPerf.log("subtitleTrackSelect", {
+      ms: playerPerf.since(selectStart),
+      via: "language-rail",
+      kind: option.entry.fallbackAddonSubtitle
+        ? "addon"
+        : Object.prototype.hasOwnProperty.call(option.entry, "embeddedSubtitleTrackIndex")
+          ? "embedded"
+          : "builtIn",
+      engine: String(PlayerController.playbackEngine || ""),
+      options: options.length,
+      languages: languages.length,
+      embeddedSubtitleTracks: Number(this.embeddedSubtitleTracks?.length || 0),
+      addonSubtitles: Number(this.subtitles?.length || 0)
+    });
     return true;
   },
 
@@ -14347,14 +14595,19 @@ export const PlayerScreen = {
     }
 
     this.startupAudioPreferenceRetryTimer = setTimeout(() => {
+      // This tick repeats every 250ms for up to 6s while startup preferences
+      // stay unresolved, so each sub-step is timed separately.
+      const retryStart = playerPerf.start();
       this.startupAudioPreferenceRetryTimer = null;
       if (this.startupAudioPreferenceApplied || !this.playerRouteActive) {
         this.clearStartupAudioPreferenceRetry();
         return;
       }
+      const syncAvPlayStart = playerPerf.start();
       if (typeof PlayerController.syncAvPlayTrackInfo === "function") {
         PlayerController.syncAvPlayTrackInfo({ force: true });
       }
+      const syncAvPlayMs = playerPerf.since(syncAvPlayStart);
       if (canRetryWebOsTracks) {
         this.loadEmbeddedSubtitleTracks();
         this.loadManifestTrackDataForCurrentStream(
@@ -14362,12 +14615,30 @@ export const PlayerScreen = {
         );
       }
       this.invalidateTrackDialogCaches();
+      const syncTrackStateStart = playerPerf.start();
       this.syncTrackState();
+      const syncTrackStateMs = playerPerf.since(syncTrackStateStart);
+      const applyStart = playerPerf.start();
       this.applyStartupAudioPreference();
+      const applyMs = playerPerf.since(applyStart);
       this.renderControlButtons();
       if (this.audioDialogVisible) {
         this.renderAudioDialog();
       }
+      playerPerf.log("startupAudioRetry", {
+        ms: playerPerf.since(retryStart),
+        syncAvPlayMs,
+        syncTrackStateMs,
+        applyMs,
+        applied: Boolean(this.startupAudioPreferenceApplied),
+        remainingMs: Math.max(
+          0,
+          Number(this.startupAudioPreferenceRetryDeadline || 0) - Date.now()
+        ),
+        embeddedAudioTracks: Number(this.embeddedAudioTracks?.length || 0),
+        embeddedSubtitleTracks: Number(this.embeddedSubtitleTracks?.length || 0),
+        pendingWebOsAudioSelection: Boolean(this.pendingWebOsAudioSelection)
+      });
     }, STARTUP_AUDIO_PREFERENCE_RETRY_INTERVAL_MS);
     return true;
   },
@@ -15560,7 +15831,18 @@ export const PlayerScreen = {
         : false;
     if ((usingAvPlay && Environment.isTizen()) || Environment.isWebOS()) {
       try {
-        if (await this.applyTvHtmlAddonSubtitle(subtitle, subtitleIndex, selectionToken)) {
+        const tvHtmlStart = playerPerf.start();
+        const tvHtmlApplied = await this.applyTvHtmlAddonSubtitle(
+          subtitle,
+          subtitleIndex,
+          selectionToken
+        );
+        playerPerf.log("addonSubtitleTvHtml", {
+          ms: playerPerf.since(tvHtmlStart),
+          applied: Boolean(tvHtmlApplied),
+          usingAvPlay
+        });
+        if (tvHtmlApplied) {
           return;
         }
       } catch (error) {
@@ -15629,7 +15911,12 @@ export const PlayerScreen = {
     let rawBody = null;
     let detectedAss = false;
     try {
+      const fetchStart = playerPerf.start();
       const raw = await this.fetchSubtitleRawBody(subtitle.url);
+      playerPerf.log("addonSubtitleFetch", {
+        ms: playerPerf.since(fetchStart),
+        bytes: Number(raw?.body?.length || 0)
+      });
       rawBody = raw;
       detectedAss = Boolean(
         raw?.body != null &&
@@ -15640,9 +15927,15 @@ export const PlayerScreen = {
           return;
         }
         this.clearHtmlSubtitleOverlay();
+        const assStart = playerPerf.start();
         const assResult = await this.applyAssSubtitleBody({
           body: raw.body,
           selectionToken
+        });
+        playerPerf.log("addonSubtitleAss", {
+          ms: playerPerf.since(assStart),
+          applied: Boolean(assResult?.applied),
+          fallbackVtt: Boolean(assResult?.fallbackVtt)
         });
         if (assResult.applied && isCurrentSelection()) {
           this.selectedAddonSubtitleId = subtitleId;
@@ -15999,7 +16292,24 @@ export const PlayerScreen = {
       if (this.subtitleFocusedRail === "options") {
         const option = options[this.subtitleOptionRailIndex];
         if (option?.entry) {
+          const selectStart = playerPerf.start();
           this.applySubtitleEntry(option.entry);
+          // Addon subtitles finish asynchronously; their fetch/parse cost is
+          // reported by the addonSubtitle* spans, not by this one.
+          playerPerf.log("subtitleTrackSelect", {
+            ms: playerPerf.since(selectStart),
+            via: "options-rail",
+            kind: option.entry.fallbackAddonSubtitle
+              ? "addon"
+              : Object.prototype.hasOwnProperty.call(option.entry, "embeddedSubtitleTrackIndex")
+                ? "embedded"
+                : "builtIn",
+            engine: String(PlayerController.playbackEngine || ""),
+            options: options.length,
+            languages: languages.length,
+            embeddedSubtitleTracks: Number(this.embeddedSubtitleTracks?.length || 0),
+            addonSubtitles: Number(this.subtitles?.length || 0)
+          });
         }
         return true;
       }
@@ -16839,7 +17149,19 @@ export const PlayerScreen = {
 
     if (isSelectKeyCode(keyCode)) {
       if (this.audioFocusedColumn === "tracks") {
+        const selectStart = playerPerf.start();
         this.applyAudioTrack(this.audioDialogIndex, { rememberSelection: true });
+        // Selection cost is backend specific, and on webOS the switch completes
+        // asynchronously, which pendingWebOsAudioSelection records.
+        playerPerf.log("audioTrackSelect", {
+          ms: playerPerf.since(selectStart),
+          engine: String(PlayerController.playbackEngine || ""),
+          audioEntries: entries.length,
+          index: Number(this.audioDialogIndex || 0),
+          embeddedAudioTracks: Number(this.embeddedAudioTracks?.length || 0),
+          manifestAudioTracks: Number(this.manifestAudioTracks?.length || 0),
+          pendingWebOsAudioSelection: Boolean(this.pendingWebOsAudioSelection)
+        });
       } else {
         this.activateAudioControl(this.audioMixFocusIndex === 0 ? 1 : 0);
       }
@@ -17028,6 +17350,7 @@ export const PlayerScreen = {
   },
 
   openSourcesPanel({ forceReload = false } = {}) {
+    const openStart = playerPerf.start();
     this.cancelSeekPreview({ commit: false });
     this.sourcesPanelVisible = true;
     this.subtitleDialogVisible = false;
@@ -17050,6 +17373,14 @@ export const PlayerScreen = {
     void this.preloadPlayerSourceLogos();
 
     const sourceRequestKey = this.getSourceRequestKey();
+    playerPerf.log("sourcesPanelOpen", {
+      ms: playerPerf.since(openStart),
+      filters: filters.length,
+      streamCandidates: Number(this.streamCandidates?.length || 0),
+      willReload: Boolean(
+        forceReload || !sourceRequestKey || sourceRequestKey !== this.completedSourceRequestKey
+      )
+    });
     // The candidates passed into the player are only a snapshot of the addons
     // that had replied before playback started. Refresh once per video so a
     // slower addon can still join the in-player list without a manual reload.
@@ -17076,6 +17407,7 @@ export const PlayerScreen = {
   },
 
   async reloadSources() {
+    const reloadStart = playerPerf.start();
     if (this.sourcesLoading) {
       return;
     }
@@ -17105,14 +17437,26 @@ export const PlayerScreen = {
         if (!chunkItems.length) {
           return;
         }
+        const chunkStart = playerPerf.start();
         this.streamCandidates = mergeStreamItems(this.streamCandidates, chunkItems);
         this.renderSourcesPanel();
         void this.preloadPlayerSourceLogos(chunkItems);
+        playerPerf.log("sourcesChunk", {
+          ms: playerPerf.since(chunkStart),
+          sinceReloadStart: playerPerf.since(reloadStart),
+          chunkItems: chunkItems.length,
+          streamCandidates: Number(this.streamCandidates?.length || 0)
+        });
       }
     };
 
     try {
+      const fetchStart = playerPerf.start();
       const result = await streamRepository.getStreamsFromAllAddons(type, videoId, options);
+      playerPerf.log("sourcesFetchAllAddons", {
+        ms: playerPerf.since(fetchStart),
+        streamCandidates: Number(this.streamCandidates?.length || 0)
+      });
       if (token !== this.sourceLoadToken) {
         return;
       }
@@ -17138,6 +17482,11 @@ export const PlayerScreen = {
         this.sourcesLoading = false;
         this.renderSourcesPanel();
         void this.preloadPlayerSourceLogos();
+        playerPerf.log("sourcesReloadSettled", {
+          ms: playerPerf.since(reloadStart),
+          streamCandidates: Number(this.streamCandidates?.length || 0),
+          error: Boolean(this.sourcesError)
+        });
       }
     }
   },
@@ -17171,6 +17520,7 @@ export const PlayerScreen = {
   },
 
   renderSourcesPanel() {
+    const renderStart = playerPerf.start();
     const panel = this.uiRefs?.sourcesPanel;
     if (!panel) {
       return;
@@ -17278,9 +17628,19 @@ export const PlayerScreen = {
     if (focusedCard) {
       focusedCard.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
+    playerPerf.log("renderSourcesPanel", {
+      ms: playerPerf.since(renderStart),
+      sources: orderedSources.length,
+      filtered: filtered.length,
+      filters: filters.length,
+      zone: String(this.sourcesFocus?.zone || ""),
+      index: Number(this.sourcesFocus?.index || 0),
+      showAddonLogo
+    });
   },
 
   syncSourcesFocusDom() {
+    const syncStart = playerPerf.start();
     const panel = this.uiRefs?.sourcesPanel;
     if (!panel || !this.sourcesPanelVisible) {
       return;
@@ -17295,6 +17655,13 @@ export const PlayerScreen = {
     // If the live DOM no longer represents the state, retain the existing full
     // render path so content and focus cannot become misaligned.
     if (!focusedNode) {
+      // Logged before delegating so the full rebuild lands in its own span.
+      playerPerf.log("sourcesFocusSync", {
+        ms: playerPerf.since(syncStart),
+        path: "rerender",
+        zone,
+        index
+      });
       this.renderSourcesPanel();
       return;
     }
@@ -17308,13 +17675,33 @@ export const PlayerScreen = {
     if (focusedNode.classList.contains("player-source-card")) {
       focusedNode.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
+    playerPerf.log("sourcesFocusSync", {
+      ms: playerPerf.since(syncStart),
+      path: "focus-only",
+      zone,
+      index,
+      focusables: Number(panel.querySelectorAll?.("[data-sources-zone]")?.length || 0)
+    });
   },
 
   moveSourcesFocus(direction) {
+    // Every arrow keypress inside the panel recomputes the ordered/filtered
+    // source lists before any focus state changes, so that prelude is timed on
+    // its own.
+    const moveStart = playerPerf.start();
     const orderedSources = this.getOrderedStreamCandidates();
     const filters = this.getSourceFilters(orderedSources);
     const list = this.getFilteredSources(orderedSources);
     this.ensureSourcesFocus(filters, list);
+    playerPerf.log("sourcesFocusMove", {
+      ms: playerPerf.since(moveStart),
+      direction: String(direction || ""),
+      sources: orderedSources.length,
+      filtered: list.length,
+      filters: filters.length,
+      zone: String(this.sourcesFocus?.zone || ""),
+      index: Number(this.sourcesFocus?.index || 0)
+    });
     const zone = this.sourcesFocus.zone;
     let index = Number(this.sourcesFocus.index || 0);
 
@@ -18653,6 +19040,7 @@ export const PlayerScreen = {
     });
   },
   moveControlFocus(delta) {
+    const moveStart = playerPerf.start();
     const controls = this.getControlDefinitions();
     if (!controls.length) {
       return;
@@ -18663,6 +19051,13 @@ export const PlayerScreen = {
       this.controlFocusZone = "buttons";
       this.controlFocusIndex = delta < 0 ? 0 : 0;
       this.syncControlFocusDom();
+      playerPerf.log("controlFocusMove", {
+        ms: playerPerf.since(moveStart),
+        delta: Number(delta || 0),
+        from: "progress",
+        controls: controls.length,
+        index: Number(this.controlFocusIndex || 0)
+      });
       return;
     }
     const nextIndex = clamp(this.controlFocusIndex + delta, 0, controls.length - 1);
@@ -18670,6 +19065,13 @@ export const PlayerScreen = {
     this.controlFocusIndex = nextIndex;
     this.syncControlFocusDom();
     this.resetControlsAutoHide();
+    playerPerf.log("controlFocusMove", {
+      ms: playerPerf.since(moveStart),
+      delta: Number(delta || 0),
+      from: "buttons",
+      controls: controls.length,
+      index: Number(this.controlFocusIndex || 0)
+    });
   },
 
   performFocusedControl() {
